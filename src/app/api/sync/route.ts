@@ -1,0 +1,119 @@
+import { NextResponse } from "next/server";
+import { readStore, writeStore } from "@/lib/db";
+import { classify, detectApplicationEvent, extractCompany, extractRole, oauthClient } from "@/lib/gmail";
+import { google } from "googleapis";
+import { randomUUID } from "node:crypto";
+
+export const runtime = "nodejs";
+let syncInProgress = false;
+
+function decode(value?: string | null) {
+  if (!value) return "";
+  return Buffer.from(value.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+}
+function findText(payload: any): string {
+  if (payload?.mimeType === "text/plain" && payload.body?.data) return decode(payload.body.data);
+  for (const part of payload?.parts || []) {
+    const found = findText(part);
+    if (found) return found;
+  }
+  return payload?.body?.data ? decode(payload.body.data) : "";
+}
+
+function normalize(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function sameApplication(app: { company: string; role: string; email_date: string }, company: string, role: string, date: string) {
+  const appCompany = normalize(app.company);
+  const incomingCompany = normalize(company);
+  const companyMatches = appCompany === incomingCompany || appCompany.includes(incomingCompany) || incomingCompany.includes(appCompany);
+  if (!companyMatches) return false;
+  const appRole = new Set(normalize(app.role).split(" ").filter((word) => word.length > 2));
+  const incomingRole = new Set(normalize(role).split(" ").filter((word) => word.length > 2));
+  const sharedRoleWords = [...appRole].filter((word) => incomingRole.has(word)).length;
+  const roleMatches = appRole.size === 0 || incomingRole.size === 0 || sharedRoleWords >= Math.min(2, appRole.size, incomingRole.size);
+  const withinWindow = Math.abs(new Date(date).getTime() - new Date(app.email_date).getTime()) <= 180 * 24 * 60 * 60 * 1000;
+  return roleMatches && withinWindow;
+}
+
+function statusRank(status: string) {
+  return ({ Review: 0, Applied: 1, Interview: 2, Rejected: 3, Offer: 3 } as Record<string, number>)[status] ?? 0;
+}
+
+function shouldAdvanceStatus(current: string, next: string) {
+  return next !== "Review" && (current === "Review" || statusRank(next) >= statusRank(current));
+}
+
+export async function POST() {
+  if (syncInProgress) return NextResponse.json({ error: "A mailbox sync is already running. Try again in a moment." }, { status: 409 });
+  syncInProgress = true;
+  try {
+    const store = await readStore();
+    const mailboxes = store.mailboxes;
+    let imported = 0;
+    for (const mailbox of mailboxes) {
+      const auth = oauthClient();
+      auth.setCredentials({ refresh_token: mailbox.refresh_token });
+      const gmail = google.gmail({ version: "v1", auth });
+      // `in:anywhere` includes Inbox, Sent, Archive, and other non-trash mail. This is
+      // required for applications the user sent directly to a hiring team.
+      const listed = await gmail.users.messages.list({ userId: "me", q: 'in:anywhere newer_than:2y {application "thank you for applying" "thanks for applying" "application was sent to" "indeed application" "with reference to your application" "your recent application" "screening round invitation" "interview invite from" "not been selected for" "new message from" "I am writing to apply" "application details" "application for"} -{"job alert" "job digest" "jobs matching" "recommended jobs" "job recommendations" fraudsters}', maxResults: 20, ...(mailbox.sync_page_token ? { pageToken: mailbox.sync_page_token } : {}) });
+      for (const item of listed.data.messages || []) {
+        if (!item.id) continue;
+        const message = await gmail.users.messages.get({ userId: "me", id: item.id, format: "full" });
+        const headers = message.data.payload?.headers || [];
+        const header = (name: string) => headers.find((h) => h.name?.toLowerCase() === name)?.value || "";
+        const subject = header("subject");
+        const from = header("from");
+        const body = findText(message.data.payload).slice(0, 12000);
+        const status = classify(subject, body);
+        if (!subject) continue;
+        const date = new Date(Number(message.data.internalDate || Date.now())).toISOString();
+        const sentByUser = /<([^>]+)>/.exec(from)?.[1]?.toLowerCase() === mailbox.email.toLowerCase() || (message.data.labelIds || []).includes("SENT");
+        const event = detectApplicationEvent(subject, body, from, sentByUser);
+        const company = extractCompany(from, subject, body, header("to"));
+        const role = extractRole(subject, body);
+        const existingMessage = store.applications.find((app) => app.email_id === item.id || app.email_ids?.includes(item.id!));
+        if (existingMessage) continue;
+        const trackedThread = store.applications.find((app) => app.mailbox_id === mailbox.id && message.data.threadId && (app.thread_id === message.data.threadId || app.thread_ids?.includes(message.data.threadId)));
+        if (trackedThread) {
+          if (["Interview", "Offer", "Rejected", "Applied"].includes(status) && date > (trackedThread.email_date || "") && shouldAdvanceStatus(trackedThread.status, status)) trackedThread.status = status;
+          trackedThread.email_ids = [...new Set([...(trackedThread.email_ids || [trackedThread.email_id]), item.id])];
+          continue;
+        }
+        if (!event) continue;
+        const matchingApplication = store.applications.find((app) => app.mailbox_id === mailbox.id && Boolean(app.applied_at) && sameApplication(app, company, role, date));
+        const eventStatus = status === "Review" ? "Applied" : status;
+        if (matchingApplication) {
+          matchingApplication.email_ids = [...new Set([...(matchingApplication.email_ids || [matchingApplication.email_id]), item.id])];
+          matchingApplication.thread_ids = [...new Set([...(matchingApplication.thread_ids || (matchingApplication.thread_id ? [matchingApplication.thread_id] : [])), ...(message.data.threadId ? [message.data.threadId] : [])])];
+          if (date > (matchingApplication.email_date || "")) {
+            if (shouldAdvanceStatus(matchingApplication.status, eventStatus)) matchingApplication.status = eventStatus;
+            matchingApplication.email_date = date;
+            matchingApplication.email_subject = subject;
+            matchingApplication.email_from = from;
+          }
+        // Only a message sent by the user can create a new application. Incoming
+        // confirmations and recruiter replies may update an existing row, but
+        // they are never treated as a new application on their own.
+        } else if (event === "submission" && sentByUser) {
+          store.applications.push({ id: randomUUID(), company, role, status: eventStatus, applied_at: event === "submission" ? date.slice(0,10) : null, mailbox_id: mailbox.id, email_id: item.id, email_ids: [item.id], thread_id: message.data.threadId || undefined, thread_ids: message.data.threadId ? [message.data.threadId] : [], email_subject: subject, email_from: from, email_date: date, notes: "", created_at: new Date().toISOString() });
+          imported++;
+        }
+      }
+      mailbox.last_sync = new Date().toISOString();
+      if (listed.data.nextPageToken) mailbox.sync_page_token = listed.data.nextPageToken;
+      else delete mailbox.sync_page_token;
+    }
+    await writeStore(store);
+    return NextResponse.json({ imported, mailboxes: mailboxes.length });
+  } catch (error) {
+    const providerError = error as { code?: number; response?: { data?: { error?: { message?: string } } } };
+    const detail = providerError.response?.data?.error?.message;
+    const quota = providerError.code === 403 && /quota|rate limit/i.test(detail || "");
+    return NextResponse.json({ error: quota ? "Gmail’s temporary query limit was reached. Wait a minute, then try Sync inboxes again." : detail || (error instanceof Error ? error.message : "Gmail sync failed.") }, { status: quota ? 429 : 502 });
+  } finally {
+    syncInProgress = false;
+  }
+}
