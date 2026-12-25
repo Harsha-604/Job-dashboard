@@ -5,7 +5,10 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test": "tsx --test tests/*.test.ts",
+    "lint": "eslint src tests",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "googleapis": "^150.0.1",
@@ -17,6 +20,9 @@
     "@types/node": "^22.15.30",
     "@types/react": "^19.0.12",
     "@types/react-dom": "^19.0.4",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^16.5.3",
+    "tsx": "^4.23.16",
     "typescript": "^5.8.3"
   }
 }

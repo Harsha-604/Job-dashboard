@@ -1,25 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { readStore, writeStore } from "@/lib/db";
-import { applicationConfidence, classify, detectApplicationEvent, extractCompany, extractRole, oauthClient } from "@/lib/gmail";
+import { applicationConfidence, classify, detectApplicationEvent, extractCompany, extractMimeText, extractRole, oauthClient } from "@/lib/gmail";
 import { google } from "googleapis";
 import { randomUUID } from "node:crypto";
 import { decryptToken, encryptToken, requireAuth } from "@/lib/security";
 
 export const runtime = "nodejs";
 let syncInProgress = false;
-
-function decode(value?: string | null) {
-  if (!value) return "";
-  return Buffer.from(value.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
-}
-function findText(payload: any): string {
-  if (payload?.mimeType === "text/plain" && payload.body?.data) return decode(payload.body.data);
-  for (const part of payload?.parts || []) {
-    const found = findText(part);
-    if (found) return found;
-  }
-  return payload?.body?.data ? decode(payload.body.data) : "";
-}
 
 function normalize(value: string) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -38,22 +25,8 @@ function sameApplication(app: { company: string; role: string; email_date: strin
   return roleMatches && withinWindow;
 }
 
-function sameCompanyWithinWindow(app: { company: string; email_date: string }, company: string, date: string) {
-  const appCompany = normalize(app.company);
-  const incomingCompany = normalize(company);
-  const companyMatches = appCompany === incomingCompany || appCompany.includes(incomingCompany) || incomingCompany.includes(appCompany);
-  return companyMatches && Math.abs(new Date(date).getTime() - new Date(app.email_date).getTime()) <= 60 * 24 * 60 * 60 * 1000;
-}
-
 function isGenericCompany(company: string) {
   return /^(unknown company|employer not shown|indeed apply|linkedin|internshala|workable)/i.test(company.trim());
-}
-
-function sameRoleWithinWindow(app: { role: string; email_date: string }, role: string, date: string) {
-  const words = new Set(normalize(app.role).split(" ").filter((word) => word.length > 3));
-  const incoming = new Set(normalize(role).split(" ").filter((word) => word.length > 3));
-  const shared = [...words].filter((word) => incoming.has(word)).length;
-  return shared >= 1 && Math.abs(new Date(date).getTime() - new Date(app.email_date).getTime()) <= 180 * 24 * 60 * 60 * 1000;
 }
 
 function statusRank(status: string) {
@@ -83,15 +56,24 @@ export async function POST(request: NextRequest) {
       // Always read the newest page. A persistent Gmail page token can point
       // past new mail after the mailbox changes, causing fresh confirmations to
       // be skipped. Existing records are deduplicated by message/thread IDs.
-      const listed = await gmail.users.messages.list({ userId: "me", q: 'in:anywhere newer_than:2y {application "thank you for applying" "thanks for applying" "application was sent to" "indeed application" "with reference to your application" "your recent application" "screening round invitation" "interview invite from" "not been selected for" "new message from" "I am writing to apply" "application details" "application for"} -{"job alert" "job digest" "jobs matching" "recommended jobs" "job recommendations" fraudsters}', maxResults: 50 });
-      for (const item of listed.data.messages || []) {
+      let pageToken: string | undefined;
+      const processedIds = new Set<string>();
+      do {
+        let listed;
+        for (let attempt = 0; ; attempt++) {
+          try { listed = await gmail.users.messages.list({ userId: "me", q: 'in:anywhere {application "thank you for applying" "thanks for applying" "application was sent to" "indeed application" "with reference to your application" "interview invite from" "not been selected for" "I am writing to apply" "application for"} -{"job alert" "job digest" "jobs matching" "recommended jobs" "job recommendations"}', maxResults: 100, pageToken }); break; }
+          catch (error) { if (attempt >= 3) throw error; await new Promise(resolve => setTimeout(resolve, 300 * (2 ** attempt))); }
+        }
+        pageToken = listed.data.nextPageToken || undefined;
+        for (const item of listed.data.messages || []) {
         if (!item.id) continue;
+        if (processedIds.has(item.id)) continue; processedIds.add(item.id);
         const message = await gmail.users.messages.get({ userId: "me", id: item.id, format: "full" });
         const headers = message.data.payload?.headers || [];
         const header = (name: string) => headers.find((h) => h.name?.toLowerCase() === name)?.value || "";
         const subject = header("subject");
         const from = header("from");
-        const body = findText(message.data.payload).slice(0, 12000);
+        const body = extractMimeText(message.data.payload).slice(0, 30000);
         const status = classify(subject, body);
         if (!subject) continue;
         const date = new Date(Number(message.data.internalDate || Date.now())).toISOString();
@@ -117,8 +99,7 @@ export async function POST(request: NextRequest) {
         }
         if (!event) continue;
         const matchingApplication = store.applications.find((app) => app.mailbox_id === mailbox.id && sameApplication(app, company, role, date))
-          || (event === "submission" ? store.applications.find((app) => app.mailbox_id === mailbox.id && sameCompanyWithinWindow(app, company, date)) : undefined)
-          || (event === "submission" && !isGenericCompany(company) ? store.applications.find((app) => app.mailbox_id === mailbox.id && isGenericCompany(app.company) && sameRoleWithinWindow(app, role, date)) : undefined);
+          || (event === "reply" && !isGenericCompany(company) && role !== "Role to review" ? store.applications.find((app) => app.mailbox_id === mailbox.id && sameApplication(app, company, role, date)) : undefined);
         const eventStatus = event === "submission" ? (confidence === "high" ? "Applied" : "Review") : (status === "Review" ? "Applied" : status);
         if (matchingApplication) {
           if (isGenericCompany(matchingApplication.company) && !isGenericCompany(company)) matchingApplication.company = company;
@@ -133,11 +114,12 @@ export async function POST(request: NextRequest) {
         // Only a message sent by the user can create a new application. Incoming
         // confirmations and recruiter replies may update an existing row, but
         // they are never treated as a new application on their own.
-        } else if (event === "submission" && confidence !== "low") {
+        } else if (event === "submission" && sentByUser && confidence === "high") {
           store.applications.push({ id: randomUUID(), company, role, status: eventStatus, applied_at: date.slice(0,10), mailbox_id: mailbox.id, email_id: item.id, email_ids: [item.id], thread_id: message.data.threadId || undefined, thread_ids: message.data.threadId ? [message.data.threadId] : [], email_subject: subject, email_from: from, email_date: date, notes: "", created_at: new Date().toISOString() });
           imported++;
         }
       }
+      } while (pageToken);
       mailbox.last_sync = new Date().toISOString();
       delete mailbox.sync_page_token;
     }

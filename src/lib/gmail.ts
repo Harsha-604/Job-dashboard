@@ -1,4 +1,3 @@
-import "server-only";
 import { google } from "googleapis";
 
 export function oauthClient() {
@@ -97,4 +96,30 @@ export function classify(subject: string, body: string) {
 export function detectPlatform(from: string, subject: string, body: string) {
   const t = `${from} ${subject} ${body.slice(0, 1500)}`.toLowerCase();
   if (/indeed/.test(t)) return "Indeed"; if (/linkedin/.test(t)) return "LinkedIn"; if (/workable/.test(t)) return "Workable"; if (/internshala/.test(t)) return "Internshala"; return "Direct email";
+}
+
+export type ReconcileRow = { id: string; company: string; role: string; status: string; mailbox_id: string; email_id: string; email_ids?: string[]; email_date: string; notes?: string; platform?: string; applied_at?: string | null };
+export type ProposedMessage = { id: string; threadId?: string; from: string; subject: string; body: string; date: string; sentByUser: boolean };
+export function planReconciliation(existing: ReconcileRow[], messages: ProposedMessage[]) {
+  const seen = new Set<string>();
+  const report: { additions: Array<Record<string,string>>; updates: Array<Record<string,string>>; skipped: Array<Record<string,string>> } = { additions: [], updates: [], skipped: [] };
+  for (const message of messages) {
+    if (!message.id || seen.has(message.id)) { report.skipped.push({ id: message.id || "", reason: "duplicate message in scan" }); continue; }
+    seen.add(message.id);
+    const event = detectApplicationEvent(message.subject, message.body, message.from, message.sentByUser);
+    const company = extractCompany(message.from, message.subject, message.body);
+    const role = extractRole(message.subject, message.body);
+    const known = existing.find(app => app.email_id === message.id || app.email_ids?.includes(message.id));
+    const tracked = existing.find(app => message.threadId && app.mailbox_id && app.email_id && (app as ReconcileRow & {thread_id?:string;thread_ids?:string[]}).thread_id === message.threadId);
+    if (known) { report.skipped.push({ id: message.id, reason: "already linked to an application" }); continue; }
+    if (tracked || event === "reply") { report.updates.push({ id: message.id, application: tracked?.id || "unmatched", status: classify(message.subject, message.body), reason: tracked ? "same Gmail thread" : "reply cannot create an application" }); continue; }
+    if (event !== "submission") { report.skipped.push({ id: message.id, reason: "no explicit submission evidence" }); continue; }
+    const confidence = applicationConfidence(message.subject, message.body, company, role, message.sentByUser);
+    if (!message.sentByUser || confidence !== "high" || company === "Unknown company" || role === "Role to review") { report.skipped.push({ id: message.id, reason: "submission evidence, employer, role, or sent-source confidence is insufficient" }); continue; }
+    const normalized = (v:string) => v.toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+    const dupe = existing.find(app => normalized(app.company) === normalized(company) && normalized(app.role) === normalized(role));
+    if (dupe) { report.updates.push({ id: message.id, application: dupe.id, reason: "matching company and role; link as duplicate evidence" }); continue; }
+    report.additions.push({ id: message.id, company, role, status: "Applied", platform: detectPlatform(message.from,message.subject,message.body), date: message.date, reason: "sent message with explicit application evidence and extracted company and role" });
+  }
+  return report;
 }
