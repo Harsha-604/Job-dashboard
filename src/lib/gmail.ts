@@ -54,8 +54,6 @@ export function extractCompany(from: string, subject: string, body = "", _recipi
   for (const pattern of patterns) { const m = combined.match(pattern); if (m?.[1]) { const v = clean(m[1]); if (v && !/gmail\.com|@/.test(v)) return v.slice(0, 100); } }
   const linkedIn = body.match(/your application was sent to\s+([^\n]+)/i); if (linkedIn) return clean(linkedIn[1]).slice(0, 100);
   const greeting = body.match(/dear\s+([A-Z][\w&.-]{1,50})\s+(?:security|hiring|recruiting) team/i); if (greeting) return greeting[1];
-  const display = from.match(/^\s*"?([^"<]+?)"?\s*</)?.[1];
-  if (display && !/indeed|linkedin|workable|internshala|gmail|notification|no.?reply/i.test(display)) return clean(display.replace(/\b(recruiting|talent|careers|hiring)\b/ig, "")).slice(0, 80);
   return "Unknown company";
 }
 export function extractRole(subject: string, body = "") {
