@@ -16,6 +16,9 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [message, setMessage] = useState("");
+  const [authenticated, setAuthenticated] = useState<boolean | null>(null);
+  const [password, setPassword] = useState("");
+  const [loginError, setLoginError] = useState("");
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -23,6 +26,8 @@ export default function Dashboard() {
 
   const refresh = useCallback(async () => {
     const [a, m] = await Promise.all([fetch("/api/applications"), fetch("/api/mailboxes")]);
+    if (a.status === 401 || m.status === 401) { setAuthenticated(false); setLoading(false); return; }
+    setAuthenticated(true);
     setApps(await a.json()); setMailboxes(await m.json()); setLoading(false);
   }, []);
   const autoSync = useCallback(async () => {
@@ -43,11 +48,12 @@ export default function Dashboard() {
     }
   }, [mailboxes.length, refresh]);
   useEffect(() => {
-    void refresh();
+    void fetch("/api/auth/session").then((response) => response.json()).then((result) => { setAuthenticated(Boolean(result.authenticated)); if (result.authenticated) void refresh(); else setLoading(false); });
     const params = new URLSearchParams(location.search);
     if (params.has("setup")) setMessage(params.get("setup") || "Gmail setup needs attention.");
     else if (params.has("connected")) setMessage("Gmail account connected. Use Sync inboxes to find application emails.");
   }, [refresh]);
+  async function login(event: React.FormEvent) { event.preventDefault(); setLoginError(""); const response = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) }); if (!response.ok) { setLoginError("Incorrect password."); return; } setPassword(""); setAuthenticated(true); await refresh(); }
   useEffect(() => {
     if (!mailboxes.length) return;
     void autoSync();
@@ -95,6 +101,7 @@ export default function Dashboard() {
   const offers = apps.filter((a) => a.status === "Offer").length;
   const connected = mailboxes.length;
 
+  if (authenticated === false) return <main className="login-shell"><form className="login-card" onSubmit={(event) => void login(event)}><div className="brand"><span className="brand-icon">a.</span><span>applied<span className="brand-dot">.</span></span></div><h1>Welcome back</h1><p>Enter your dashboard password to continue.</p><input type="password" autoFocus value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Dashboard password" /><button className="primary-button" type="submit">Sign in</button>{loginError && <span className="login-error">{loginError}</span>}</form></main>;
   return <main className="shell">
     <aside className="sidebar">
       <a className="brand" href="#"><span className="brand-icon">a.</span><span>applied<span className="brand-dot">.</span></span></a>

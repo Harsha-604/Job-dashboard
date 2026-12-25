@@ -1,0 +1,14 @@
+import "server-only";
+import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { NextRequest, NextResponse } from "next/server";
+
+const cookieName = "job_dashboard_session";
+function secret(name: string) { const value = process.env[name]; if (!value || value.length < 32) throw new Error(`${name} must be configured with at least 32 characters.`); return value; }
+function signature(value: string) { return createHmac("sha256", secret("SESSION_SECRET")).update(value).digest("base64url"); }
+export function setSession(response: NextResponse) { const value = `${Date.now()}.${randomBytes(24).toString("base64url")}`; response.cookies.set(cookieName, `${value}.${signature(value)}`, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", maxAge: 60 * 60 * 24 * 7, path: "/" }); return response; }
+export function clearSession(response: NextResponse) { response.cookies.delete(cookieName); return response; }
+export function isAuthenticated(request: NextRequest) { const raw = request.cookies.get(cookieName)?.value || ""; const parts = raw.split("."); if (parts.length !== 3) return false; const value = `${parts[0]}.${parts[1]}`; if (!/^\d+$/.test(parts[0]) || Date.now() - Number(parts[0]) > 7 * 24 * 60 * 60 * 1000) return false; const expected = Buffer.from(signature(value)); const actual = Buffer.from(parts[2]); return expected.length === actual.length && timingSafeEqual(expected, actual); }
+export function requireAuth(request: NextRequest) { if (!isAuthenticated(request)) return NextResponse.json({ error: "Authentication required" }, { status: 401 }); return null; }
+export function encryptToken(token: string) { const key = Buffer.from(secret("TOKEN_ENCRYPTION_KEY"), "base64"); if (key.length !== 32) throw new Error("TOKEN_ENCRYPTION_KEY must be base64 for exactly 32 bytes."); const iv = randomBytes(12); const cipher = createCipheriv("aes-256-gcm", key, iv); const ciphertext = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]); return `v1:${iv.toString("base64url")}:${cipher.getAuthTag().toString("base64url")}:${ciphertext.toString("base64url")}`; }
+export function decryptToken(value: string) { if (!value.startsWith("v1:")) return value; const key = Buffer.from(secret("TOKEN_ENCRYPTION_KEY"), "base64"); const [, iv, tag, ciphertext] = value.split(":"); const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(iv, "base64url")); decipher.setAuthTag(Buffer.from(tag, "base64url")); return Buffer.concat([decipher.update(Buffer.from(ciphertext, "base64url")), decipher.final()]).toString("utf8"); }
+export function validOrigin(request: NextRequest) { if (request.method === "GET" || request.method === "HEAD") return true; const origin = request.headers.get("origin"); if (!origin) return process.env.NODE_ENV !== "production"; return origin === new URL(request.url).origin; }

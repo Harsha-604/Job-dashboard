@@ -1,8 +1,9 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { readStore, writeStore } from "@/lib/db";
 import { applicationConfidence, classify, detectApplicationEvent, extractCompany, extractRole, oauthClient } from "@/lib/gmail";
 import { google } from "googleapis";
 import { randomUUID } from "node:crypto";
+import { decryptToken, encryptToken, requireAuth } from "@/lib/security";
 
 export const runtime = "nodejs";
 let syncInProgress = false;
@@ -52,7 +53,8 @@ function shouldAdvanceStatus(current: string, next: string) {
   return next !== "Review" && (current === "Review" || statusRank(next) >= statusRank(current));
 }
 
-export async function POST() {
+export async function POST(request: NextRequest) {
+  const denied = requireAuth(request); if (denied) return denied;
   if (syncInProgress) return NextResponse.json({ error: "A mailbox sync is already running. Try again in a moment." }, { status: 409 });
   syncInProgress = true;
   try {
@@ -61,7 +63,9 @@ export async function POST() {
     let imported = 0;
     for (const mailbox of mailboxes) {
       const auth = oauthClient();
-      auth.setCredentials({ refresh_token: mailbox.refresh_token });
+      const refreshToken = decryptToken(mailbox.refresh_token);
+      if (!mailbox.refresh_token.startsWith("v1:")) mailbox.refresh_token = encryptToken(refreshToken);
+      auth.setCredentials({ refresh_token: refreshToken });
       const gmail = google.gmail({ version: "v1", auth });
       // `in:anywhere` includes Inbox, Sent, Archive, and other non-trash mail. This is
       // required for applications the user sent directly to a hiring team.

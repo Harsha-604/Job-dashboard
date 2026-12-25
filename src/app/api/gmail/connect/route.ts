@@ -1,10 +1,13 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { oauthClient } from "@/lib/gmail";
 import { randomBytes } from "node:crypto";
+import { isAuthenticated } from "@/lib/security";
 
 export const runtime = "nodejs";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  // OAuth initiation is only available from an authenticated dashboard session.
+  if (!isAuthenticated(request)) return NextResponse.json({ error: "Authentication required" }, { status: 401 });
   try {
     const client = oauthClient();
     const state = randomBytes(24).toString("hex");

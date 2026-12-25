@@ -3,6 +3,7 @@ import { readStore, writeStore } from "@/lib/db";
 import { oauthClient } from "@/lib/gmail";
 import { google } from "googleapis";
 import { randomUUID } from "node:crypto";
+import { encryptToken } from "@/lib/security";
 
 export const runtime = "nodejs";
 
@@ -24,8 +25,9 @@ export async function GET(request: NextRequest) {
     if (!email) throw new Error("Google did not provide an email address.");
     const store = await readStore();
     const current = store.mailboxes.find((mailbox) => mailbox.email === email);
-    if (current) current.refresh_token = tokens.refresh_token;
-    else store.mailboxes.push({ id: randomUUID(), email, refresh_token: tokens.refresh_token, connected_at: new Date().toISOString(), last_sync: null });
+    const encryptedToken = encryptToken(tokens.refresh_token);
+    if (current) current.refresh_token = encryptedToken;
+    else store.mailboxes.push({ id: randomUUID(), email, refresh_token: encryptedToken, connected_at: new Date().toISOString(), last_sync: null });
     await writeStore(store);
     const response = NextResponse.redirect(new URL("/?connected=1", request.url));
     response.cookies.delete("gmail_oauth_state");
