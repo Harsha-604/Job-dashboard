@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { readStore, writeStore } from "@/lib/db";
-import { classify, detectApplicationEvent, extractCompany, extractRole, oauthClient } from "@/lib/gmail";
+import { applicationConfidence, classify, detectApplicationEvent, extractCompany, extractRole, oauthClient } from "@/lib/gmail";
 import { google } from "googleapis";
 import { randomUUID } from "node:crypto";
 
@@ -35,6 +35,13 @@ function sameApplication(app: { company: string; role: string; email_date: strin
   const roleMatches = appRole.size === 0 || incomingRole.size === 0 || sharedRoleWords >= Math.min(2, appRole.size, incomingRole.size);
   const withinWindow = Math.abs(new Date(date).getTime() - new Date(app.email_date).getTime()) <= 180 * 24 * 60 * 60 * 1000;
   return roleMatches && withinWindow;
+}
+
+function sameCompanyWithinWindow(app: { company: string; email_date: string }, company: string, date: string) {
+  const appCompany = normalize(app.company);
+  const incomingCompany = normalize(company);
+  const companyMatches = appCompany === incomingCompany || appCompany.includes(incomingCompany) || incomingCompany.includes(appCompany);
+  return companyMatches && Math.abs(new Date(date).getTime() - new Date(app.email_date).getTime()) <= 60 * 24 * 60 * 60 * 1000;
 }
 
 function statusRank(status: string) {
@@ -74,6 +81,7 @@ export async function POST() {
         const event = detectApplicationEvent(subject, body, from, sentByUser);
         const company = extractCompany(from, subject, body, header("to"));
         const role = extractRole(subject, body);
+        const confidence = event === "submission" ? applicationConfidence(subject, body, company, role, sentByUser) : "low";
         const existingMessage = store.applications.find((app) => app.email_id === item.id || app.email_ids?.includes(item.id!));
         if (existingMessage) continue;
         const trackedThread = store.applications.find((app) => app.mailbox_id === mailbox.id && message.data.threadId && (app.thread_id === message.data.threadId || app.thread_ids?.includes(message.data.threadId)));
@@ -83,8 +91,9 @@ export async function POST() {
           continue;
         }
         if (!event) continue;
-        const matchingApplication = store.applications.find((app) => app.mailbox_id === mailbox.id && Boolean(app.applied_at) && sameApplication(app, company, role, date));
-        const eventStatus = status === "Review" ? "Applied" : status;
+        const matchingApplication = store.applications.find((app) => app.mailbox_id === mailbox.id && sameApplication(app, company, role, date))
+          || (event === "submission" ? store.applications.find((app) => app.mailbox_id === mailbox.id && sameCompanyWithinWindow(app, company, date)) : undefined);
+        const eventStatus = event === "submission" ? (confidence === "high" ? "Applied" : "Review") : (status === "Review" ? "Applied" : status);
         if (matchingApplication) {
           matchingApplication.email_ids = [...new Set([...(matchingApplication.email_ids || [matchingApplication.email_id]), item.id])];
           matchingApplication.thread_ids = [...new Set([...(matchingApplication.thread_ids || (matchingApplication.thread_id ? [matchingApplication.thread_id] : [])), ...(message.data.threadId ? [message.data.threadId] : [])])];
@@ -97,8 +106,8 @@ export async function POST() {
         // Only a message sent by the user can create a new application. Incoming
         // confirmations and recruiter replies may update an existing row, but
         // they are never treated as a new application on their own.
-        } else if (event === "submission" && sentByUser) {
-          store.applications.push({ id: randomUUID(), company, role, status: eventStatus, applied_at: event === "submission" ? date.slice(0,10) : null, mailbox_id: mailbox.id, email_id: item.id, email_ids: [item.id], thread_id: message.data.threadId || undefined, thread_ids: message.data.threadId ? [message.data.threadId] : [], email_subject: subject, email_from: from, email_date: date, notes: "", created_at: new Date().toISOString() });
+        } else if (event === "submission" && confidence !== "low") {
+          store.applications.push({ id: randomUUID(), company, role, status: eventStatus, applied_at: date.slice(0,10), mailbox_id: mailbox.id, email_id: item.id, email_ids: [item.id], thread_id: message.data.threadId || undefined, thread_ids: message.data.threadId ? [message.data.threadId] : [], email_subject: subject, email_from: from, email_date: date, notes: "", created_at: new Date().toISOString() });
           imported++;
         }
       }

@@ -26,6 +26,18 @@ export function detectApplicationEvent(subject: string, body: string, from: stri
   return null;
 }
 
+export function applicationConfidence(subject: string, body: string, company: string, role: string, sentByUser: boolean): "high" | "medium" | "low" {
+  const text = `${subject} ${body.slice(0, 2400)}`.toLowerCase();
+  if (/job alert|job digest|jobs matching|recommended jobs|job recommendations|daily vacancies|fraudsters|browse jobs/.test(text)) return "low";
+  const genericCompany = /^(unknown company|linkedin|indeed apply|internshala|workable|employer not shown)/i.test(company.trim());
+  const genericRole = /^(role to review|role not stated|application confirmation|thanks for applying|your application|next steps)/i.test(role.trim()) || role.trim().length < 4;
+  if (sentByUser && !genericCompany && !genericRole) return "high";
+  if (sentByUser && !genericRole) return "medium";
+  if (!genericCompany && !genericRole && /application|applied|submitted|received|sent to|thank you for applying|thanks for applying/.test(text)) return "high";
+  if ((!genericCompany || !genericRole) && /application|applied|submitted|received|sent to/.test(text)) return "medium";
+  return "low";
+}
+
 export function classify(subject: string, body: string) {
   const subjectText = subject.toLowerCase();
   const text = `${subject} ${body.slice(0, 1800)}`.toLowerCase();
@@ -77,6 +89,8 @@ export function extractRole(subject: string, body = "") {
   const linkedinSentIndex = lines.findIndex((line) => /your application was sent to/i.test(line));
   if (linkedinSentIndex >= 0 && lines[linkedinSentIndex + 1]) return lines[linkedinSentIndex + 1].slice(0, 100);
   const patterns = [
+    /application for (?:the )?(.+?)\s+(?:job|position|role)(?:\s+at|\s+with|[.\n])/i,
+    /your application for (?:the )?(.+?)\s+(?:job|position|role)/i,
     /application for (?:the )?(.+?)\s+(?:job|position|role)\s+(?:at|with)\s+/i,
     /application for (?:the )?(.+?)\s+(?:job|position|role)(?:\.|\n|$)/i,
     /application position:\s*(.+)/i,
