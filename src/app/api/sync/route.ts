@@ -45,6 +45,17 @@ function sameCompanyWithinWindow(app: { company: string; email_date: string }, c
   return companyMatches && Math.abs(new Date(date).getTime() - new Date(app.email_date).getTime()) <= 60 * 24 * 60 * 60 * 1000;
 }
 
+function isGenericCompany(company: string) {
+  return /^(unknown company|employer not shown|indeed apply|linkedin|internshala|workable)/i.test(company.trim());
+}
+
+function sameRoleWithinWindow(app: { role: string; email_date: string }, role: string, date: string) {
+  const words = new Set(normalize(app.role).split(" ").filter((word) => word.length > 3));
+  const incoming = new Set(normalize(role).split(" ").filter((word) => word.length > 3));
+  const shared = [...words].filter((word) => incoming.has(word)).length;
+  return shared >= 1 && Math.abs(new Date(date).getTime() - new Date(app.email_date).getTime()) <= 180 * 24 * 60 * 60 * 1000;
+}
+
 function statusRank(status: string) {
   return ({ Review: 0, Applied: 1, Interview: 2, Rejected: 3, Offer: 3 } as Record<string, number>)[status] ?? 0;
 }
@@ -69,7 +80,10 @@ export async function POST(request: NextRequest) {
       const gmail = google.gmail({ version: "v1", auth });
       // `in:anywhere` includes Inbox, Sent, Archive, and other non-trash mail. This is
       // required for applications the user sent directly to a hiring team.
-      const listed = await gmail.users.messages.list({ userId: "me", q: 'in:anywhere newer_than:2y {application "thank you for applying" "thanks for applying" "application was sent to" "indeed application" "with reference to your application" "your recent application" "screening round invitation" "interview invite from" "not been selected for" "new message from" "I am writing to apply" "application details" "application for"} -{"job alert" "job digest" "jobs matching" "recommended jobs" "job recommendations" fraudsters}', maxResults: 20, ...(mailbox.sync_page_token ? { pageToken: mailbox.sync_page_token } : {}) });
+      // Always read the newest page. A persistent Gmail page token can point
+      // past new mail after the mailbox changes, causing fresh confirmations to
+      // be skipped. Existing records are deduplicated by message/thread IDs.
+      const listed = await gmail.users.messages.list({ userId: "me", q: 'in:anywhere newer_than:2y {application "thank you for applying" "thanks for applying" "application was sent to" "indeed application" "with reference to your application" "your recent application" "screening round invitation" "interview invite from" "not been selected for" "new message from" "I am writing to apply" "application details" "application for"} -{"job alert" "job digest" "jobs matching" "recommended jobs" "job recommendations" fraudsters}', maxResults: 50 });
       for (const item of listed.data.messages || []) {
         if (!item.id) continue;
         const message = await gmail.users.messages.get({ userId: "me", id: item.id, format: "full" });
@@ -87,7 +101,14 @@ export async function POST(request: NextRequest) {
         const role = extractRole(subject, body);
         const confidence = event === "submission" ? applicationConfidence(subject, body, company, role, sentByUser) : "low";
         const existingMessage = store.applications.find((app) => app.email_id === item.id || app.email_ids?.includes(item.id!));
-        if (existingMessage) continue;
+        if (existingMessage) {
+          // A previous sync may have stored a generic portal name before the
+          // employer could be extracted. Enrich that same record on later syncs.
+          if (isGenericCompany(existingMessage.company) && !isGenericCompany(company)) existingMessage.company = company;
+          if ((existingMessage.role === "Role to review" || existingMessage.role === "Cyber Security Intern") && role && role !== "Role to review") existingMessage.role = role;
+          if (message.data.threadId) existingMessage.thread_id = message.data.threadId;
+          continue;
+        }
         const trackedThread = store.applications.find((app) => app.mailbox_id === mailbox.id && message.data.threadId && (app.thread_id === message.data.threadId || app.thread_ids?.includes(message.data.threadId)));
         if (trackedThread) {
           if (["Interview", "Offer", "Rejected", "Applied"].includes(status) && date > (trackedThread.email_date || "") && shouldAdvanceStatus(trackedThread.status, status)) trackedThread.status = status;
@@ -96,9 +117,11 @@ export async function POST(request: NextRequest) {
         }
         if (!event) continue;
         const matchingApplication = store.applications.find((app) => app.mailbox_id === mailbox.id && sameApplication(app, company, role, date))
-          || (event === "submission" ? store.applications.find((app) => app.mailbox_id === mailbox.id && sameCompanyWithinWindow(app, company, date)) : undefined);
+          || (event === "submission" ? store.applications.find((app) => app.mailbox_id === mailbox.id && sameCompanyWithinWindow(app, company, date)) : undefined)
+          || (event === "submission" && !isGenericCompany(company) ? store.applications.find((app) => app.mailbox_id === mailbox.id && isGenericCompany(app.company) && sameRoleWithinWindow(app, role, date)) : undefined);
         const eventStatus = event === "submission" ? (confidence === "high" ? "Applied" : "Review") : (status === "Review" ? "Applied" : status);
         if (matchingApplication) {
+          if (isGenericCompany(matchingApplication.company) && !isGenericCompany(company)) matchingApplication.company = company;
           matchingApplication.email_ids = [...new Set([...(matchingApplication.email_ids || [matchingApplication.email_id]), item.id])];
           matchingApplication.thread_ids = [...new Set([...(matchingApplication.thread_ids || (matchingApplication.thread_id ? [matchingApplication.thread_id] : [])), ...(message.data.threadId ? [message.data.threadId] : [])])];
           if (date > (matchingApplication.email_date || "")) {
@@ -116,8 +139,7 @@ export async function POST(request: NextRequest) {
         }
       }
       mailbox.last_sync = new Date().toISOString();
-      if (listed.data.nextPageToken) mailbox.sync_page_token = listed.data.nextPageToken;
-      else delete mailbox.sync_page_token;
+      delete mailbox.sync_page_token;
     }
     await writeStore(store);
     return NextResponse.json({ imported, mailboxes: mailboxes.length });

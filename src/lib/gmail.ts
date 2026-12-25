@@ -49,9 +49,13 @@ export function classify(subject: string, body: string) {
 }
 
 export function extractCompany(from: string, subject: string, body = "", recipients = "") {
-  if (/indeedapply@/i.test(from)) return "Employer not shown (Indeed)";
   const explicit = [
+    /application submitted[\s\S]{0,700}?\b([A-Z][A-Za-z0-9&.'-]{1,50}(?:\s+[A-Z][A-Za-z0-9&.'-]{1,50}){0,3})\s+-\s+[A-Z][A-Za-z .'-]{2,35},\s*[A-Z]{2,}/i,
     /application (?:was )?sent to\s+([^\n|]+)/i,
+    /your application (?:was|has been) sent to\s+([^\n|.]+)/i,
+    /application submitted to\s+([^\n|.]+)/i,
+    /employer\s*:\s*([^\n|.]+)/i,
+    /company\s*:\s*([^\n|.]+)/i,
     /\brole at\s+([^\n.]+)/i,
     /\bposition at\s+([^\n.]+)/i,
     /\bposition with\s+([^\n.]+)/i,
@@ -80,7 +84,7 @@ export function extractCompany(from: string, subject: string, body = "", recipie
   const clean = senderName && !senderName.includes("@");
   if (clean && senderName.length < 60) return senderName.replace(/\b(Recruiting|Talent|Careers|Hiring)\b/i, "").trim();
   const subjectMatch = subject.match(/(?:at|with)\s+([\w&.' -]{2,50})/i);
-  return subjectMatch?.[1]?.trim() || "Unknown company";
+  return subjectMatch?.[1]?.trim() || ( /indeedapply@/i.test(from) ? "Employer not shown (Indeed)" : "Unknown company");
 }
 
 export function extractRole(subject: string, body = "") {

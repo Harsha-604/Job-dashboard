@@ -4,9 +4,11 @@ This is a single-user dashboard. API requests require a signed, HTTP-only sessio
 
 Gmail uses read-only OAuth. Refresh tokens are stored as AES-256-GCM ciphertext with a unique 96-bit IV and authentication tag. `TOKEN_ENCRYPTION_KEY` must be a base64-encoded 32-byte key and must stay outside the repository.
 
+The complete `data/jobs.json` store is also encrypted with AES-256-GCM using a separate `DATA_ENCRYPTION_KEY`. The file contains only an authenticated ciphertext envelope (`JDB1:iv:tag:ciphertext`). On first read after this setting is configured, an existing plaintext JSON file is parsed, encrypted to a verified temporary file, atomically swapped into place, and the plaintext source is removed. If parsing, encryption, verification, or authentication fails, the original file is left untouched and the request fails safely.
+
 ## Required production configuration
 
-Set `DASHBOARD_PASSWORD`, `SESSION_SECRET`, and `TOKEN_ENCRYPTION_KEY` in the hosting provider's secret store. Use HTTPS and set the production Google OAuth redirect URI to the deployed callback URL. Do not commit `.env.local`, `data/`, or generated secrets.
+Set `DASHBOARD_PASSWORD`, `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY`, and the separate `DATA_ENCRYPTION_KEY` in the hosting provider's secret store. Use HTTPS and set the production Google OAuth redirect URI to the deployed callback URL. Do not commit `.env.local`, `data/`, or generated secrets.
 
 ## Known limitations
 
